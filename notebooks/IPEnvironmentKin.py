@@ -8,6 +8,7 @@ License is based on Creative Commons: Attribution-NonCommercial 4.0 Internationa
 """
 from IPPlanarManipulator import PlanarJoint, PlanarRobot
 from IPEnvironment import CollisionChecker, OBSTACLE_COLOR, MIN_PENETRATION_DEPTH
+from IPEnvironmentDistance import DistanceLineCheck
 from IPPerfMonitor import IPPerfMonitor
 from shapely.geometry import Point, Polygon, LineString
 from shapely import plotting
@@ -172,6 +173,86 @@ class KinChainCollisionChecker(CollisionChecker):
                       extent=(self.limits[0][0], self.limits[0][1], self.limits[1][0], self.limits[1][1]),
                       cmap=ListedColormap([(1, 1, 1, 0), to_rgba(OBSTACLE_COLOR, 0.3)]), vmin=0, vmax=1)
 
+
+
+class KinChainDistanceCollisionChecker(KinChainCollisionChecker):
+    """Collision checker for a planar robot, which additionally returns the distance of the robot to the obstacles
+    and the free range of every joint, as needed by the hierarchical A* (IPHierarchicalAStar.py, IP-8-1).
+
+    The distance d is measured in the work space. It is transformed into the joint space with the distance
+    decrement table (DD-table) of the slides "Hierarchical A*": s_ij is the largest distance of a point of link j
+    from joint i, i.e. a rotation of joint i by delta_phi moves no point of link j further than s_ij * |delta_phi|.
+
+    linkDistances=True: instead of the smallest distance d of the whole robot the distance d_j of every link is
+    used (delta_phi_i,max = min_j d_j / s_ij). This is less conservative: a link far from the obstacles does not
+    limit the motion.
+    """
+
+    def __init__(self, kin_chain, scene, limits=[[-3.0, 3.0], [-3.0, 3.0]], statistic=None, fk_resolution=0.1,
+                 link_radius=0.0, skeleton="axis", linkDistances=False):
+        super(KinChainDistanceCollisionChecker, self).__init__(kin_chain, scene, limits, statistic, fk_resolution,
+                                                               link_radius, skeleton)
+        self.useLinkDistances = linkDistances
+
+    def isInLimits(self, pos):
+        return all(limit[0] <= value <= limit[1] for value, limit in zip(pos, self.limits))
+
+    def linkDistances(self, pos):
+        """Distance of every link (line or capsule) to the nearest obstacle, 0.0 if the link collides.
+        Without obstacles: math.inf"""
+        self.kin_chain.move(pos)
+        joint_positions = self.kin_chain.get_transforms()
+        distances = []
+        for i in range(1, len(joint_positions)):
+            start, end = joint_positions[i - 1], joint_positions[i]
+            link = LineString([(start[0], start[1]), (end[0], end[1])])
+            d = min((value.distance(link) for value in self.scene.values()), default=float("inf"))
+            distances.append(max(d - self.link_radius, 0.0))
+        return distances
+
+    @IPPerfMonitor
+    def distance(self, pos):
+        """Smallest distance of the robot to the obstacles in the work space.
+        In collision or outside the limits -> 0.0, without obstacles -> math.inf"""
+        assert (len(pos) == self.getDim())
+        if not self.isInLimits(pos):
+            return 0.0
+        return min(self.linkDistances(pos))
+
+    def ddTable(self):
+        """Distance decrement table [s_ij]: s_ij = l_i + ... + l_(j-1) + r_sj for j >= i, otherwise 0.
+        l_k is the length of link k (distance of its joints), r_sj the farthest point of link j from its joint:
+        its length plus the radius of the capsule."""
+        lengths = [joint.a for joint in self.kin_chain.joints]
+        n = len(lengths)
+        return [[sum(lengths[i:j]) + lengths[j] + self.link_radius if j >= i else 0.0 for j in range(n)]
+                for i in range(n)]
+
+    def freeRange(self, pos, d=None):
+        """How far every joint may move alone without collision: delta_phi_i,max = min_(j >= i) d / s_ij.
+        All motions with sum(|delta_phi_i| / delta_phi_i,max) <= 1 are collision-free (a rhombus in the joint space).
+        d: the distance at pos (computed if not given)"""
+        table = self.ddTable()
+        n = self.getDim()
+        if self.useLinkDistances:
+            distances = self.linkDistances(pos)
+        else:
+            d = self.distance(pos) if d is None else d
+            distances = [d] * n
+        return [min(distances[j] / table[i][j] for j in range(i, n)) for i in range(n)]
+
+    def freeStep(self, pos, direction, d=None):
+        """Which part t of the motion pos + t * direction is collision-free for sure?
+        The motion stays inside the free rhombus, as long as sum(t * |direction_i| / delta_phi_i,max) <= 1."""
+        free = self.freeRange(pos, d)
+        used = sum(abs(u) / f for u, f in zip(direction, free))
+        return float("inf") if used == 0.0 else 1.0 / used
+
+
+class KinChainDistanceLineCollisionChecker(DistanceLineCheck, KinChainDistanceCollisionChecker):
+    """Collision checker for a planar robot, which checks lines in the joint space with the distance and the
+    distance decrement table instead of sampling them with fk_resolution (see DistanceLineCheck): no collision
+    between two samples can be missed."""
 
 
 def planarRobotVisualize(kin_chain, ax, color='g', linewidth=1.5):
